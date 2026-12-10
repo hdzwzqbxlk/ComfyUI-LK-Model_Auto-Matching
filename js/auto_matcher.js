@@ -1142,19 +1142,85 @@ function findMissingModels() {
     return missing;
 }
 
+/**
+ * 规范化模型路径以便比对 combo 选项与后端返回的新值。
+ * 后端 os.path.normpath 与 ComfyUI 选项在 Windows 上通常都用反斜杠，
+ * 但部分自定义节点会写入正斜杠，统一后再比较可避免重复插入选项。
+ * @param {*} value 原始值
+ * @returns {string} 规范化后的小写路径
+ */
+function normalizeModelOption(value) {
+    return String(value).replace(/\\/g, "/").toLowerCase();
+}
+
+/**
+ * 把匹配结果写回节点，并立即清除 ComfyUI 的 missing-model 红框。
+ *
+ * 根因：ComfyUI 前端的缺失模型扫描以
+ * `widget.options.values.includes(widget.value)` 判定模型是否缺失，
+ * 并把结果缓存进 missingModelStore（渲染层据此给 combo 控件画红框）。
+ * 旧实现只改 `widget.value`，既没把新值登记进 options.values，
+ * 也没让前端重扫，所以红框要等刷新页面重建选项后才消失。
+ *
+ * @param {Array<Object>} matches 后端返回的匹配结果
+ */
 function applyFixes(matches) {
     const graph = app.graph;
+    let appliedCount = 0;
+
     for (const match of matches) {
         const node = graph.getNodeById(match.id);
-        if (node) {
-            const widget = node.widgets.find(w => w.name === match.widget_name);
-            if (widget) {
-                widget.value = match.new_value;
-                if (widget.callback) {
-                    widget.callback(match.new_value);
-                }
+        if (!node || !node.widgets) continue;
+
+        const widget = node.widgets.find(w => w.name === match.widget_name);
+        if (!widget) continue;
+
+        const newValue = match.new_value;
+        let finalValue = newValue;
+
+        // 1) 把新值登记进 combo 选项列表：使后续扫描判定 isMissing=false，
+        //    同时避免工作流重新配置时把该值重置为 options[0]。
+        const values = widget.options && widget.options.values;
+        if (Array.isArray(values)) {
+            const normalized = normalizeModelOption(newValue);
+            const existing = values.find(v => normalizeModelOption(v) === normalized);
+            if (existing !== undefined) {
+                // 选项里已有同路径（仅分隔符/大小写不同）的项，直接复用，
+                // 保证 options.includes(widget.value) 为 true。
+                finalValue = existing;
+            } else {
+                values.push(newValue);
             }
         }
+
+        // 2) 写回节点值并触发节点自身回调（与 ComfyUI 官方 setWidgetValue 一致）。
+        //    回调异常不能阻断后续的红框清除，否则修复会失效。
+        widget.value = finalValue;
+        if (widget.callback) {
+            try {
+                widget.callback(finalValue);
+            } catch (e) {
+                console.warn("[LK Auto Match] 节点回调执行失败:", e);
+            }
+        }
+        appliedCount++;
     }
+
     graph.setDirtyCanvas(true, true);
+
+    // 3) 通知 ComfyUI 重扫缺失模型状态，立即撤掉红框，无需刷新网页。
+    //    reloadDefs:false 避免重新拉取 /object_info 覆盖刚补入的选项；
+    //    silent:true 避免弹出无谓提示。
+    if (appliedCount > 0 && typeof app.refreshMissingModels === "function") {
+        try {
+            const refreshPromise = app.refreshMissingModels({ silent: true, reloadDefs: false });
+            if (refreshPromise && typeof refreshPromise.catch === "function") {
+                refreshPromise.catch(e =>
+                    console.warn("[LK Auto Match] 刷新缺失模型状态失败:", e)
+                );
+            }
+        } catch (e) {
+            console.warn("[LK Auto Match] 刷新缺失模型状态失败:", e);
+        }
+    }
 }
